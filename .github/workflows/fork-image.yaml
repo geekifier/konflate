@@ -1,0 +1,98 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Fork Image
+
+on:
+  push:
+    branches:
+      - fix/flate-withheld-source-emission
+    paths-ignore:
+      - "**.md"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  image:
+    name: Image
+    if: ${{ github.repository == 'geekifier/konflate' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Versions come from the files upstream keeps them in; the image version
+      # is the upstream release plus the pinned flate commit.
+      - name: Resolve versions
+        id: versions
+        run: |
+          tool() { sed -n "s/^$1 = \"\(.*\)\"\$/\1/p" .mise/config.toml; }
+          release="$(jq -er '."."' .release-please-manifest.json)"
+          flate="$(sed -n 's|^replace github.com/home-operations/flate => .*-\([0-9a-f]\{12\}\)$|\1|p' go.mod)"
+          [ -n "${flate}" ] || { echo "::error::no flate replace directive in go.mod"; exit 1; }
+          {
+            echo "go=$(tool go)"
+            echo "node=$(tool node)"
+            echo "pnpm=$(tool pnpm)"
+            echo "version=${release}-flate.$(printf '%s' "${flate}" | cut -c1-7)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          no-cache: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.versions.outputs.version }}
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.versions.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.versions.outputs.version }}
+            REVISION=${{ github.sha }}
+            GO_VERSION=${{ steps.versions.outputs.go }}
+            NODE_VERSION=${{ steps.versions.outputs.node }}
+            PNPM_VERSION=${{ steps.versions.outputs.pnpm }}
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.versions.outputs.version }}
+        run: echo "\`${IMAGE}:${VERSION}@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
